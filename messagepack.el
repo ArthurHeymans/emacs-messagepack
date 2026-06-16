@@ -98,9 +98,7 @@ bare unibyte string."
 
 (defun messagepack-bin-make (bytes)
   "Return a MessagePack bin wrapper around unibyte string BYTES."
-  (unless (and (stringp bytes) (not (multibyte-string-p bytes)))
-    (signal 'wrong-type-argument (list 'unibyte-string-p bytes)))
-  (messagepack-bin--make bytes))
+  (messagepack-bin--make (messagepack--check-unibyte-string bytes)))
 
 (cl-defstruct (messagepack-ext (:constructor nil)
                                (:constructor messagepack-ext--make (type data))
@@ -113,9 +111,7 @@ bare unibyte string."
 TYPE must be in the signed 8-bit range [-128, 127]."
   (unless (and (integerp type) (<= -128 type 127))
     (signal 'args-out-of-range (list type -128 127)))
-  (unless (and (stringp data) (not (multibyte-string-p data)))
-    (signal 'wrong-type-argument (list 'unibyte-string-p data)))
-  (messagepack-ext--make type data))
+  (messagepack-ext--make type (messagepack--check-unibyte-string data)))
 
 (cl-defstruct (messagepack-array (:constructor nil)
                                  (:constructor messagepack-array-make (elements))
@@ -133,6 +129,20 @@ TYPE must be in the signed 8-bit range [-128, 127]."
   "Signal if COUNT exceeds MAX for WHAT."
   (unless (and (integerp count) (<= 0 count max))
     (error "%s length out of MessagePack range: %S" what count)))
+
+(defun messagepack--check-unibyte-string (bytes)
+  "Signal unless BYTES is a unibyte string, then return BYTES."
+  (unless (and (stringp bytes) (not (multibyte-string-p bytes)))
+    (signal 'wrong-type-argument (list 'unibyte-string-p bytes)))
+  bytes)
+
+(defun messagepack--signed-from-unsigned (unsigned size)
+  "Interpret UNSIGNED as a SIZE-byte signed two's-complement integer."
+  (let* ((bits (* 8 size))
+         (sign-bit (ash 1 (1- bits))))
+    (if (zerop (logand unsigned sign-bit))
+        unsigned
+      (- unsigned (ash 1 bits)))))
 
 (defun messagepack--unsigned-to-bytes (integer size)
   "Return INTEGER as SIZE big-endian bytes."
@@ -181,12 +191,7 @@ TYPE must be in the signed 8-bit range [-128, 127]."
 
 (defun messagepack-read-int (size)
   "Read SIZE big-endian bytes as a signed integer."
-  (let* ((unsigned (messagepack-read-uint size))
-         (bits (* 8 size))
-         (sign-bit (ash 1 (1- bits))))
-    (if (zerop (logand unsigned sign-bit))
-        unsigned
-      (- unsigned (ash 1 bits)))))
+  (messagepack--signed-from-unsigned (messagepack-read-uint size) size))
 
 (defun messagepack-unsigned-to-bytes (integer size)
   "Return unsigned INTEGER as SIZE big-endian bytes."
@@ -205,12 +210,8 @@ TYPE must be in the signed 8-bit range [-128, 127]."
 
 (defun messagepack-bytes-to-signed (bytes)
   "Return big-endian BYTES as a signed two's-complement integer."
-  (let* ((unsigned (messagepack-bytes-to-unsigned bytes))
-         (bits (* 8 (length bytes)))
-         (sign-bit (ash 1 (1- bits))))
-    (if (zerop (logand unsigned sign-bit))
-        unsigned
-      (- unsigned (ash 1 bits)))))
+  (messagepack--signed-from-unsigned (messagepack-bytes-to-unsigned bytes)
+                                     (length bytes)))
 
 (defun messagepack--bits-to-float (bits exponent-bits fraction-bits bias)
   "Convert IEEE-754 BITS to an Emacs float.
@@ -308,28 +309,34 @@ EXPONENT-BITS, FRACTION-BITS, and BIAS describe the float format."
 
 (defun messagepack--read-array (count)
   "Read a MessagePack array with COUNT elements."
-  (let ((values (cl-loop repeat count collect (messagepack-read))))
-    (pcase messagepack-array-type
-      ('list values)
-      ('vector (vconcat values))
-      (other (error "Invalid messagepack-array-type: %S" other)))))
+  (pcase messagepack-array-type
+    ('list
+     (cl-loop repeat count collect (messagepack--read)))
+    ('vector
+     (let ((values (make-vector count nil))
+           (index 0))
+       (while (< index count)
+         (aset values index (messagepack--read))
+         (setq index (1+ index)))
+       values))
+    (other (error "Invalid messagepack-array-type: %S" other))))
 
 (defun messagepack--read-map (count)
   "Read a MessagePack map with COUNT key/value pairs."
   (pcase messagepack-map-type
     ('alist
      (cl-loop repeat count
-              collect (cons (messagepack--convert-key (messagepack-read))
-                            (messagepack-read))))
+              collect (cons (messagepack--convert-key (messagepack--read))
+                            (messagepack--read))))
     ('plist
      (cl-loop repeat count
-              nconc (list (messagepack--convert-key (messagepack-read))
-                          (messagepack-read))))
+              nconc (list (messagepack--convert-key (messagepack--read))
+                          (messagepack--read))))
     ('hash-table
      (let ((table (make-hash-table :test 'equal :size count)))
        (cl-loop repeat count
-                do (puthash (messagepack--convert-key (messagepack-read))
-                            (messagepack-read)
+                do (puthash (messagepack--convert-key (messagepack--read))
+                            (messagepack--read)
                             table))
        table))
     (other (error "Invalid messagepack-map-type: %S" other))))
@@ -363,6 +370,52 @@ EXPONENT-BITS, FRACTION-BITS, and BIAS describe the float format."
         (messagepack--decode-timestamp length data)
       (messagepack-ext-make type data))))
 
+(defun messagepack--read ()
+  "Read one MessagePack object using the current dynamic decode options."
+  (let ((byte (messagepack-read-byte)))
+    (cond
+     ;; Fixed families.
+     ((<= byte #x7f) byte)
+     ((<= #x80 byte #x8f) (messagepack--read-map (logand byte #x0f)))
+     ((<= #x90 byte #x9f) (messagepack--read-array (logand byte #x0f)))
+     ((<= #xa0 byte #xbf) (messagepack--read-utf8 (logand byte #x1f)))
+     ((<= #xe0 byte #xff) (- byte 256))
+     (t
+      (pcase byte
+        (#xc0 messagepack-null)
+        (#xc1 (error "Invalid MessagePack prefix 0xc1"))
+        (#xc2 messagepack-false)
+        (#xc3 t)
+        (#xc4 (messagepack--read-bin (messagepack-read-uint 1)))
+        (#xc5 (messagepack--read-bin (messagepack-read-uint 2)))
+        (#xc6 (messagepack--read-bin (messagepack-read-uint 4)))
+        (#xc7 (messagepack--read-ext (messagepack-read-uint 1)))
+        (#xc8 (messagepack--read-ext (messagepack-read-uint 2)))
+        (#xc9 (messagepack--read-ext (messagepack-read-uint 4)))
+        (#xca (messagepack-read-float32))
+        (#xcb (messagepack-read-float64))
+        (#xcc (messagepack-read-uint 1))
+        (#xcd (messagepack-read-uint 2))
+        (#xce (messagepack-read-uint 4))
+        (#xcf (messagepack-read-uint 8))
+        (#xd0 (messagepack-read-int 1))
+        (#xd1 (messagepack-read-int 2))
+        (#xd2 (messagepack-read-int 4))
+        (#xd3 (messagepack-read-int 8))
+        (#xd4 (messagepack--read-ext 1))
+        (#xd5 (messagepack--read-ext 2))
+        (#xd6 (messagepack--read-ext 4))
+        (#xd7 (messagepack--read-ext 8))
+        (#xd8 (messagepack--read-ext 16))
+        (#xd9 (messagepack--read-utf8 (messagepack-read-uint 1)))
+        (#xda (messagepack--read-utf8 (messagepack-read-uint 2)))
+        (#xdb (messagepack--read-utf8 (messagepack-read-uint 4)))
+        (#xdc (messagepack--read-array (messagepack-read-uint 2)))
+        (#xdd (messagepack--read-array (messagepack-read-uint 4)))
+        (#xde (messagepack--read-map (messagepack-read-uint 2)))
+        (#xdf (messagepack--read-map (messagepack-read-uint 4)))
+        (_ (error "Invalid MessagePack prefix: 0x%02x" byte)))))))
+
 ;;;###autoload
 (cl-defun messagepack-read (&key
                             (array-type messagepack-array-type)
@@ -382,49 +435,7 @@ the corresponding dynamic defaults for this read and all nested values."
         (messagepack-bin-type bin-type)
         (messagepack-null null-value)
         (messagepack-false false-value))
-    (let ((byte (messagepack-read-byte)))
-      (cond
-       ;; Fixed families.
-       ((<= byte #x7f) byte)
-       ((<= #x80 byte #x8f) (messagepack--read-map (logand byte #x0f)))
-       ((<= #x90 byte #x9f) (messagepack--read-array (logand byte #x0f)))
-       ((<= #xa0 byte #xbf) (messagepack--read-utf8 (logand byte #x1f)))
-       ((<= #xe0 byte #xff) (- byte 256))
-       (t
-        (pcase byte
-          (#xc0 messagepack-null)
-          (#xc1 (error "Invalid MessagePack prefix 0xc1"))
-          (#xc2 messagepack-false)
-          (#xc3 t)
-          (#xc4 (messagepack--read-bin (messagepack-read-uint 1)))
-          (#xc5 (messagepack--read-bin (messagepack-read-uint 2)))
-          (#xc6 (messagepack--read-bin (messagepack-read-uint 4)))
-          (#xc7 (messagepack--read-ext (messagepack-read-uint 1)))
-          (#xc8 (messagepack--read-ext (messagepack-read-uint 2)))
-          (#xc9 (messagepack--read-ext (messagepack-read-uint 4)))
-          (#xca (messagepack-read-float32))
-          (#xcb (messagepack-read-float64))
-          (#xcc (messagepack-read-uint 1))
-          (#xcd (messagepack-read-uint 2))
-          (#xce (messagepack-read-uint 4))
-          (#xcf (messagepack-read-uint 8))
-          (#xd0 (messagepack-read-int 1))
-          (#xd1 (messagepack-read-int 2))
-          (#xd2 (messagepack-read-int 4))
-          (#xd3 (messagepack-read-int 8))
-          (#xd4 (messagepack--read-ext 1))
-          (#xd5 (messagepack--read-ext 2))
-          (#xd6 (messagepack--read-ext 4))
-          (#xd7 (messagepack--read-ext 8))
-          (#xd8 (messagepack--read-ext 16))
-          (#xd9 (messagepack--read-utf8 (messagepack-read-uint 1)))
-          (#xda (messagepack--read-utf8 (messagepack-read-uint 2)))
-          (#xdb (messagepack--read-utf8 (messagepack-read-uint 4)))
-          (#xdc (messagepack--read-array (messagepack-read-uint 2)))
-          (#xdd (messagepack--read-array (messagepack-read-uint 4)))
-          (#xde (messagepack--read-map (messagepack-read-uint 2)))
-          (#xdf (messagepack--read-map (messagepack-read-uint 4)))
-          (_ (error "Invalid MessagePack prefix: 0x%02x" byte))))))))
+    (messagepack--read)))
 
 ;;;###autoload
 (cl-defun messagepack-decode (bytes &key
@@ -437,8 +448,7 @@ the corresponding dynamic defaults for this read and all nested values."
   "Decode the first MessagePack object in unibyte string BYTES.
 ARRAY-TYPE, MAP-TYPE, KEY-TYPE, BIN-TYPE, NULL-VALUE, and FALSE-VALUE
 are the same keyword arguments as for `messagepack-read'."
-  (unless (and (stringp bytes) (not (multibyte-string-p bytes)))
-    (signal 'wrong-type-argument (list 'unibyte-string-p bytes)))
+  (messagepack--check-unibyte-string bytes)
   (with-temp-buffer
     (set-buffer-multibyte nil)
     (insert bytes)
@@ -523,8 +533,7 @@ for wider values, and report WHAT in range errors."
 
 (defun messagepack--encode-bin (bytes)
   "Encode unibyte string BYTES as a MessagePack bin value."
-  (unless (and (stringp bytes) (not (multibyte-string-p bytes)))
-    (signal 'wrong-type-argument (list 'unibyte-string-p bytes)))
+  (messagepack--check-unibyte-string bytes)
   (let ((length (length bytes)))
     (messagepack--check-count length #xffffffff "bin")
     (concat
@@ -542,9 +551,16 @@ for wider values, and report WHAT in range errors."
 
 (defun messagepack--encode-array (sequence)
   "Encode SEQUENCE as a MessagePack array."
-  (let ((items (if (vectorp sequence) (append sequence nil) sequence)))
-    (concat (messagepack--encode-count (length items) #x90 15 #xdc #xdd "array")
-            (apply #'concat (mapcar #'messagepack-encode items)))))
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert (messagepack--encode-count (length sequence) #x90 15 #xdc #xdd
+                                       "array"))
+    (if (vectorp sequence)
+        (cl-loop for item across sequence
+                 do (insert (messagepack-encode item)))
+      (dolist (item sequence)
+        (insert (messagepack-encode item))))
+    (buffer-string)))
 
 (defun messagepack--alist-p (object)
   "Return non-nil if OBJECT is a non-empty alist."
@@ -569,22 +585,27 @@ for wider values, and report WHAT in range errors."
       (push (cons (pop plist) (pop plist)) alist))
     (nreverse alist)))
 
-(defun messagepack--hash-table-to-alist (table)
-  "Return hash TABLE as an alist."
-  (let (alist)
-    (maphash (lambda (key value)
-               (push (cons key value) alist))
-             table)
-    (nreverse alist)))
-
 (defun messagepack--encode-map (pairs)
   "Encode PAIRS as a MessagePack map."
-  (concat (messagepack--encode-count (length pairs) #x80 15 #xde #xdf "map")
-          (apply #'concat
-                 (mapcar (lambda (pair)
-                           (concat (messagepack-encode (car pair))
-                                   (messagepack-encode (cdr pair))))
-                         pairs))))
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert (messagepack--encode-count (length pairs) #x80 15 #xde #xdf "map"))
+    (dolist (pair pairs)
+      (insert (messagepack-encode (car pair)))
+      (insert (messagepack-encode (cdr pair))))
+    (buffer-string)))
+
+(defun messagepack--encode-hash-table (table)
+  "Encode hash TABLE as a MessagePack map without first building an alist."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert (messagepack--encode-count (hash-table-count table) #x80 15
+                                       #xde #xdf "map"))
+    (maphash (lambda (key value)
+               (insert (messagepack-encode key))
+               (insert (messagepack-encode value)))
+             table)
+    (buffer-string)))
 
 (defun messagepack--encode-ext (ext)
   "Encode EXT as a MessagePack extension."
@@ -642,7 +663,7 @@ for wider values, and report WHAT in range errors."
    ((vectorp object)
     (messagepack--encode-array object))
    ((hash-table-p object)
-    (messagepack--encode-map (messagepack--hash-table-to-alist object)))
+    (messagepack--encode-hash-table object))
    ((messagepack--alist-p object)
     (messagepack--encode-map object))
    ((messagepack--plist-p object)
