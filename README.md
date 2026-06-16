@@ -203,3 +203,11 @@ emacs -Q --batch -L . -f batch-byte-compile messagepack.el
 The GitHub Actions workflow also downloads and runs the MIT-licensed
 [`kawanet/msgpack-test-suite`](https://github.com/kawanet/msgpack-test-suite)
 decode conformance fixtures.
+
+## License
+
+Copyright (C) 2026 Arthur Heymans.
+
+`messagepack.el` is free software under the GNU General Public License, either
+version 3 of the License, or (at your option) any later version.  See
+[`COPYING`](COPYING) for the full license text.

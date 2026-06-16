@@ -3,9 +3,12 @@
 ;; Copyright (C) 2026 Arthur Heymans
 
 ;; Author: Arthur Heymans <arthur@aheymans.xyz>
+;; Maintainer: Arthur Heymans <arthur@aheymans.xyz>
+;; URL: https://github.com/ArthurHeymans/emacs-messagepack
 ;; Keywords: lisp, data
 ;; Package-Requires: ((emacs "27.1"))
 ;; Version: 0.1.0
+;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;; This file is not part of GNU Emacs.
 
@@ -210,7 +213,8 @@ TYPE must be in the signed 8-bit range [-128, 127]."
       (- unsigned (ash 1 bits)))))
 
 (defun messagepack--bits-to-float (bits exponent-bits fraction-bits bias)
-  "Convert IEEE-754 BITS to an Emacs float."
+  "Convert IEEE-754 BITS to an Emacs float.
+EXPONENT-BITS, FRACTION-BITS, and BIAS describe the float format."
   (let* ((sign (if (zerop (logand bits (ash 1 (+ exponent-bits fraction-bits))))
                    1.0
                  -1.0))
@@ -431,7 +435,8 @@ the corresponding dynamic defaults for this read and all nested values."
                                     (null-value messagepack-null)
                                     (false-value messagepack-false))
   "Decode the first MessagePack object in unibyte string BYTES.
-Keyword arguments are the same as for `messagepack-read'."
+ARRAY-TYPE, MAP-TYPE, KEY-TYPE, BIN-TYPE, NULL-VALUE, and FALSE-VALUE
+are the same keyword arguments as for `messagepack-read'."
   (unless (and (stringp bytes) (not (multibyte-string-p bytes)))
     (signal 'wrong-type-argument (list 'unibyte-string-p bytes)))
   (with-temp-buffer
@@ -455,7 +460,9 @@ ARGS are forwarded to `messagepack-read'."
     (apply #'messagepack-read args)))
 
 (defun messagepack--encode-count (count fixed-base fixed-max marker16 marker32 what)
-  "Encode COUNT with fixed and 16/32-bit MessagePack length prefixes."
+  "Encode COUNT with MessagePack length prefixes.
+Use FIXED-BASE through FIXED-MAX for fixed values, MARKER16 and MARKER32
+for wider values, and report WHAT in range errors."
   (messagepack--check-count count #xffffffff what)
   (cond
    ((<= count fixed-max)
@@ -537,15 +544,15 @@ ARGS are forwarded to `messagepack-read'."
   "Encode SEQUENCE as a MessagePack array."
   (let ((items (if (vectorp sequence) (append sequence nil) sequence)))
     (concat (messagepack--encode-count (length items) #x90 15 #xdc #xdd "array")
-            (mapconcat #'messagepack-encode items ""))))
+            (apply #'concat (mapcar #'messagepack-encode items)))))
 
 (defun messagepack--alist-p (object)
-  "Return non-nil if OBJECT looks like a non-empty alist."
+  "Return non-nil if OBJECT is a non-empty alist."
   (and (consp object)
        (cl-every #'consp object)))
 
 (defun messagepack--plist-p (object)
-  "Return non-nil if OBJECT looks like a keyword plist."
+  "Return non-nil if OBJECT is a keyword plist."
   (let ((tail object)
         (ok t))
     (while (and ok tail)
@@ -573,11 +580,11 @@ ARGS are forwarded to `messagepack-read'."
 (defun messagepack--encode-map (pairs)
   "Encode PAIRS as a MessagePack map."
   (concat (messagepack--encode-count (length pairs) #x80 15 #xde #xdf "map")
-          (mapconcat (lambda (pair)
-                       (concat (messagepack-encode (car pair))
-                               (messagepack-encode (cdr pair))))
-                     pairs
-                     "")))
+          (apply #'concat
+                 (mapcar (lambda (pair)
+                           (concat (messagepack-encode (car pair))
+                                   (messagepack-encode (cdr pair))))
+                         pairs))))
 
 (defun messagepack--encode-ext (ext)
   "Encode EXT as a MessagePack extension."
@@ -650,7 +657,7 @@ ARGS are forwarded to `messagepack-read'."
   (mapconcat (lambda (byte) (format "%02x" byte)) bytes ""))
 
 (defun messagepack-readable-p (bytes)
-  "Return non-nil if BYTES contains a complete first MessagePack object."
+  "Return non-nil if BYTES contain a complete first MessagePack object."
   (condition-case nil
       (progn (messagepack-decode bytes) t)
     (end-of-buffer nil)))
