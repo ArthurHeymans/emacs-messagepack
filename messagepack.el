@@ -503,7 +503,7 @@ for wider values, and report WHAT in range errors."
 
 (defun messagepack--encode-string (string)
   "Encode STRING as a MessagePack UTF-8 str value."
-  (let* ((bytes (encode-coding-string string 'utf-8 t))
+  (let* ((bytes (encode-coding-string string 'utf-8))
          (length (length bytes)))
     (messagepack--check-count length #xffffffff "string")
     (concat
